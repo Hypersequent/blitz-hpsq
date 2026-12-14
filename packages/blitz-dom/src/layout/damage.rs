@@ -11,6 +11,20 @@ use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::values::specified::box_::DisplayOutside;
 
+// pdfmadness: Taffy has no static position and applies insets to every
+// in-flow box. Sticky boxes stay in flow on paper too. Use the same
+// conversion in table layout, which makes its own grid item styles.
+pub(super) fn layout_style(style: &ComputedValues) -> taffy::Style<style::Atom> {
+    let mut result = stylo_taffy::to_taffy_style(style);
+    if matches!(
+        style.get_box().clone_position(),
+        Position::Static | Position::Sticky
+    ) {
+        result.inset = taffy::Rect::auto();
+    }
+    result
+}
+
 pub(crate) const CONSTRUCT_BOX: RestyleDamage =
     RestyleDamage::from_bits_retain(0b_0000_0000_0001_0000);
 pub(crate) const CONSTRUCT_FC: RestyleDamage =
@@ -261,6 +275,28 @@ impl BaseDocument {
     pub fn flush_styles_to_layout(&mut self, node_id: usize) {
         let doc_id = self.id();
 
+        // pdfmadness: whether the parent stretches this item across its inline axis (a column
+        // flexbox, or a grid), for the fit-content correction below. Parents are flushed first.
+        let (in_stretching_column, in_stretching_grid) = self
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.parent)
+            .and_then(|p| self.nodes.get(p))
+            .map(|p| {
+                let stretches =
+                    |a: Option<taffy::AlignItems>| matches!(a, None | Some(taffy::AlignItems::Stretch));
+                (
+                    p.style.display == taffy::Display::Flex
+                        && matches!(
+                            p.style.flex_direction,
+                            taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
+                        )
+                        && stretches(p.style.align_items),
+                    p.style.display == taffy::Display::Grid && stretches(p.style.justify_items),
+                )
+            })
+            .unwrap_or((false, false));
+
         let display = {
             let node = self.nodes.get_mut(node_id).unwrap();
             let _damage = node.damage().unwrap_or(ALL_DAMAGE);
@@ -274,8 +310,47 @@ impl BaseDocument {
             };
 
             // if damage.intersects(RestyleDamage::RELAYOUT | CONSTRUCT_BOX) {
-            node.style = stylo_taffy::to_taffy_style(style);
+            node.style = layout_style(style);
             node.display_constructed_as = style.clone_display();
+            // pdfmadness: two layout corrections that taffy has no style for.
+            {
+                use style::values::computed::{MaxSize, Size};
+                let position = style.get_position();
+                // `width` or `max-width` of fit-content / max-content on a
+                // block: size it to its content, as taffy does for tables,
+                // instead of stretching it to the container.
+                let shrink_to_fit = matches!(
+                    position.max_width,
+                    MaxSize::FitContent | MaxSize::MaxContent | MaxSize::MinContent
+                ) || matches!(
+                    position.width,
+                    Size::FitContent | Size::MaxContent | Size::MinContent
+                );
+                if shrink_to_fit && node.style.display == taffy::Display::Block {
+                    node.style.item_is_table = true;
+                }
+                // The same for an item that its flex column or grid would stretch: start-aligned,
+                // taffy gives it its content width.
+                let stretched = |a: Option<taffy::AlignItems>| {
+                    matches!(a, None | Some(taffy::AlignItems::Stretch))
+                };
+                if shrink_to_fit && node.style.size.width.is_auto() {
+                    if in_stretching_column && stretched(node.style.align_self) {
+                        node.style.align_self = Some(taffy::AlignItems::Start);
+                    }
+                    if in_stretching_grid && stretched(node.style.justify_self) {
+                        node.style.justify_self = Some(taffy::AlignItems::Start);
+                    }
+                }
+                // `overflow: hidden` with an automatic height: nothing can
+                // scroll on paper, and taffy would give such a grid or flex
+                // item a zero minimum height, collapsing its row.
+                if node.style.overflow.y != taffy::Overflow::Visible
+                    && node.style.size.height.is_auto()
+                {
+                    node.style.overflow.y = taffy::Overflow::Visible;
+                }
+            }
             // }
 
             // Flush background image from style to dedicated storage on the node

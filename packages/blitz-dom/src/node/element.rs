@@ -542,9 +542,57 @@ pub struct TextLayout {
     pub text: String,
     pub content_widths: Option<ContentWidths>,
     pub layout: parley::layout::Layout<TextBrush>,
+    // pdfmadness: the parent's font strut and vertical geometry for paragraphs
+    // with atomic inlines. Parley's original glyph runs and wrapping stay intact.
+    pub(crate) strut: Strut,
+    // Original inset before table layout adds extra alignment padding.
+    pub content_top: f32,
+    pub(crate) aligned: Vec<parley::layout::LineMetrics>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Strut {
+    pub font_size: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub x_height: f32,
+    pub baseline: f32,
+    pub height: f32,
 }
 
 impl TextLayout {
+    /// pdfmadness: Parley adds a cursor line after a final hard break.
+    /// A real line can have an empty text range too (e.g. <br><img>).
+    /// Use this iterator even on rebroken column and list marker layouts.
+    pub fn content_lines(
+        layout: &parley::Layout<TextBrush>,
+    ) -> impl Iterator<Item = parley::layout::Line<'_, TextBrush>> {
+        let n = layout.len();
+        let trailing = n >= 2
+            && layout.get(n - 2).unwrap().break_reason() == parley::layout::BreakReason::Explicit
+            && layout
+                .get(n - 1)
+                .is_some_and(|line| line.text_range().is_empty() && line.items().next().is_none());
+        layout.lines().take(n - usize::from(trailing))
+    }
+
+    /// pdfmadness: one source of vertical coordinates for painting and pagination.
+    pub fn lines(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            parley::layout::Line<'_, TextBrush>,
+            parley::layout::LineMetrics,
+        ),
+    > {
+        Self::content_lines(&self.layout)
+            .enumerate()
+            .map(|(i, line)| {
+                let metrics = self.aligned.get(i).copied().unwrap_or(*line.metrics());
+                (line, metrics)
+            })
+    }
+
     pub fn new() -> Self {
         Default::default()
     }

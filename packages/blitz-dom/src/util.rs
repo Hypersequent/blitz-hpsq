@@ -100,10 +100,86 @@ pub fn walk_tree(indent: usize, node: &Node) {
     }
 }
 
+/// Fonts supplied by the embedder for text inside SVG, with the database
+/// built from them. Without this, SVG text only ever sees system fonts, and
+/// where there are none (wasm32-unknown-unknown) it is dropped.
+#[cfg(feature = "svg")]
+#[allow(clippy::type_complexity)]
+static SVG_FONTS: std::sync::RwLock<Option<(Vec<Arc<Vec<u8>>>, Arc<fontdb::Database>)>> =
+    std::sync::RwLock::new(None);
+
+/// Make `fonts` available to text in SVG, in addition to system fonts.
+///
+/// Cheap to call repeatedly with the same fonts: the database is rebuilt
+/// only when the list changes.
+#[cfg(feature = "svg")]
+pub fn set_svg_fonts(fonts: &[Arc<Vec<u8>>]) {
+    if let Ok(current) = SVG_FONTS.read() {
+        if let Some((have, _)) = current.as_ref() {
+            if have.len() == fonts.len() && have.iter().zip(fonts).all(|(a, b)| Arc::ptr_eq(a, b)) {
+                return;
+            }
+        }
+    }
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let system_faces = db.len();
+    for data in fonts {
+        db.load_font_data((**data).clone());
+    }
+    if system_faces == 0 {
+        // No system fonts: point the generic families at the supplied fonts,
+        // otherwise they name fonts (Arial, Times New Roman, ...) that are
+        // not there.
+        let mut sans: Option<String> = None;
+        let mut serif: Option<String> = None;
+        let mut mono: Option<String> = None;
+        for face in db.faces() {
+            let Some((name, _)) = face.families.first() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let slot = if face.monospaced || lower.contains("mono") || lower.contains("courier") {
+                &mut mono
+            } else if lower.contains("serif") && !lower.contains("sans") {
+                &mut serif
+            } else {
+                &mut sans
+            };
+            if slot.is_none() {
+                *slot = Some(name.clone());
+            }
+        }
+        let any = sans.clone().or_else(|| serif.clone()).or_else(|| mono.clone());
+        if let Some(any) = any {
+            let sans = sans.unwrap_or_else(|| any.clone());
+            db.set_serif_family(serif.unwrap_or_else(|| sans.clone()));
+            db.set_monospace_family(mono.unwrap_or_else(|| sans.clone()));
+            db.set_cursive_family(sans.clone());
+            db.set_fantasy_family(sans.clone());
+            db.set_sans_serif_family(sans);
+        }
+    }
+    if let Ok(mut current) = SVG_FONTS.write() {
+        *current = Some((fonts.to_vec(), Arc::new(db)));
+    }
+}
+
+#[cfg(feature = "svg")]
+// pdfmadness: registered SVG pictures use the same fonts as inline SVG.
+pub fn svg_fontdb() -> Arc<fontdb::Database> {
+    SVG_FONTS
+        .read()
+        .ok()
+        .and_then(|current| current.as_ref().map(|(_, db)| Arc::clone(db)))
+        .unwrap_or_else(|| Arc::clone(&*FONT_DB))
+}
+
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg(source: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+    let fontdb = svg_fontdb();
     let options = usvg::Options {
-        fontdb: Arc::clone(&*FONT_DB),
+        fontdb,
         ..Default::default()
     };
 
