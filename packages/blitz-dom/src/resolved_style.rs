@@ -394,12 +394,9 @@ impl BaseDocument {
             "grid-template-columns" | "grid-template-rows"
                 if display.inside() == DisplayInside::Grid =>
             {
-                if let Some(info) =
-                    node.element_data()
-                        .and_then(|data| match &data.detailed_layout_info {
-                            taffy::DetailedLayoutInfo::Grid(info) => Some(info),
-                            _ => None,
-                        })
+                if let Some(info) = node
+                    .element_data()
+                    .and_then(|data| data.detailed_layout_info.grid())
                 {
                     return if property_name == "grid-template-columns" {
                         info.grid_template_columns(zoom)
@@ -421,10 +418,7 @@ impl BaseDocument {
                 );
                 let info = node
                     .element_data()
-                    .and_then(|data| match &data.detailed_layout_info {
-                        taffy::DetailedLayoutInfo::Grid(info) => Some(info),
-                        _ => None,
-                    });
+                    .and_then(|data| data.detailed_layout_info.grid());
                 if let Some(info) = info
                     && (rows_are_none || columns_are_none)
                     && matches!(pos_styles.grid_template_areas, GridTemplateAreas::None)
