@@ -177,7 +177,8 @@ pub(crate) fn make_device(viewport: &Viewport, font_ctx: Arc<Mutex<FontContext>>
     let device_pixel_ratio = euclid::Scale::new(viewport.scale());
 
     Device::new(
-        MediaType::screen(),
+        // pdfmadness: the output is paged media, so `@media print` applies.
+        MediaType::print(),
         selectors::matching::QuirksMode::NoQuirks,
         viewport_size,
         device_pixel_ratio,

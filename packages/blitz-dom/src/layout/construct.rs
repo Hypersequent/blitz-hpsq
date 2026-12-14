@@ -60,8 +60,8 @@ fn push_children_and_pseudos(layout_children: &mut Vec<usize>, node: &Node) {
     }
 }
 
-/// Convert a relative line height to an absolute one
-fn resolve_line_height(line_height: parley::LineHeight, font_size: f32) -> f32 {
+/// pdfmadness: also used for percentage vertical-align.
+pub(super) fn resolve_line_height(line_height: parley::LineHeight, font_size: f32) -> f32 {
     match line_height {
         parley::LineHeight::FontSizeRelative(relative) => relative * font_size,
         parley::LineHeight::Absolute(absolute) => absolute,
@@ -791,6 +791,42 @@ pub(crate) fn build_inline_layout_into(
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
+    // pdfmadness: measure the parent's zero-width CSS strut with its own
+    // font, even for lines with no text or only differently styled children.
+    text_layout.aligned.clear();
+    if !text_layout.layout.inline_boxes().is_empty() {
+        use skrifa::{
+            FontRef, MetadataProvider,
+            instance::{LocationRef, Size},
+        };
+        let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
+        builder.push_text("x");
+        let mut probe = parley::Layout::default();
+        builder.build_into(&mut probe);
+        probe.break_all_lines(None);
+        if let Some(line) = probe.get(0) {
+            let metrics = line.metrics();
+            let x_height = line
+                .runs()
+                .next()
+                .and_then(|run| {
+                    let font = run.font();
+                    let face = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+                    face.metrics(Size::new(run.font_size()), LocationRef::default())
+                        .x_height
+                })
+                .filter(|x| *x > 0.0)
+                .unwrap_or(parley_style.font_size * scale * 0.5);
+            text_layout.strut = crate::node::Strut {
+                font_size: parley_style.font_size * scale,
+                ascent: metrics.ascent.round(),
+                descent: metrics.descent.round(),
+                x_height,
+                baseline: metrics.baseline,
+                height: metrics.line_height,
+            };
+        }
+    }
     return;
 
     fn build_inline_layout_recursive(
@@ -941,7 +977,62 @@ pub(crate) fn build_inline_layout_into(
             NodeData::Text(data) => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 // dbg!(&data.content);
-                builder.push_text(&data.content);
+                // pdfmadness: apply text-transform (uppercase, lowercase,
+                // capitalize) of the element the text belongs to.
+                let transform = node
+                    .parent
+                    .and_then(|parent| nodes.get(parent))
+                    .and_then(|parent| parent.primary_styles())
+                    .map(|s| s.get_inherited_text().text_transform);
+                match transform {
+                    Some(t) if t.contains(style::values::specified::TextTransform::UPPERCASE) => {
+                        builder.push_text(&data.content.to_uppercase());
+                    }
+                    Some(t) if t.contains(style::values::specified::TextTransform::LOWERCASE) => {
+                        builder.push_text(&data.content.to_lowercase());
+                    }
+                    Some(t) if t.contains(style::values::specified::TextTransform::CAPITALIZE) => {
+                        let mut out = String::with_capacity(data.content.len());
+                        let mut at_word_start = true;
+                        for ch in data.content.chars() {
+                            if at_word_start && ch.is_alphanumeric() {
+                                out.extend(ch.to_uppercase());
+                            } else {
+                                out.push(ch);
+                            }
+                            at_word_start = !(ch.is_alphanumeric() || ch == '\'');
+                        }
+                        builder.push_text(&out);
+                    }
+                    // pdfmadness: the fonts have no glyph for a tab. Where
+                    // white space is kept (`<pre>`), expand it to the next
+                    // multiple of 8 columns; elsewhere it is a space.
+                    _ if data.content.contains('\t') => {
+                        let preserve = !matches!(collapse_mode, WhiteSpaceCollapse::Collapse);
+                        let mut out = String::with_capacity(data.content.len() + 16);
+                        let mut column = 0usize;
+                        for ch in data.content.chars() {
+                            match ch {
+                                '\t' if preserve => {
+                                    let n = 8 - column % 8;
+                                    out.extend(std::iter::repeat_n(' ', n));
+                                    column += n;
+                                }
+                                '\t' => out.push(' '),
+                                '\n' => {
+                                    out.push(ch);
+                                    column = 0;
+                                }
+                                _ => {
+                                    out.push(ch);
+                                    column += 1;
+                                }
+                            }
+                        }
+                        builder.push_text(&out);
+                    }
+                    _ => builder.push_text(&data.content),
+                }
             }
             NodeData::Comment => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

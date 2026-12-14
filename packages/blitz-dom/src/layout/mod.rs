@@ -303,7 +303,7 @@ impl LayoutPartialTree for BaseDocument {
                     // The default CSS file will set
                     match node.style.display {
                         Display::Block => compute_block_layout(tree, node_id, inputs),
-                        Display::Flex => compute_flexbox_layout(tree, node_id, inputs),
+                        Display::Flex => compute_wrapping_flexbox_layout(tree, node_id, inputs),
                         Display::Grid => compute_grid_layout(tree, node_id, inputs),
                         Display::None => taffy::LayoutOutput::HIDDEN,
                     }
@@ -314,6 +314,47 @@ impl LayoutPartialTree for BaseDocument {
             }
         })
     }
+}
+
+/// pdfmadness: flex layout that does not wrap a line over a rounding error.
+///
+/// A row that wraps is often exactly as wide as its items: a `width: fit-content` parent is
+/// sized from the sum of their widths. taffy adds those widths again when it fills the lines
+/// and starts a new line as soon as the sum exceeds the width. In `f32` the two sums can differ
+/// in the last bit once the widths are fractions (any `zoom`, or `rem` margins), and the last
+/// item then dropped to a second line although it fits. Taffy has no hook
+/// for its line collection comparison. Allow only a few rounding steps,
+/// capped below a CSS layout unit, on the constraint used for wrapping.
+fn compute_wrapping_flexbox_layout(
+    tree: &mut BaseDocument,
+    node_id: NodeId,
+    mut inputs: taffy::tree::LayoutInput,
+) -> taffy::tree::LayoutOutput {
+    let relax = |width: f32| width + (width.abs() * (4.0 * f32::EPSILON)).min(0.01);
+    let style = &tree.nodes[usize::from(node_id)].style;
+    let wrapping_row = style.flex_wrap != taffy::FlexWrap::NoWrap
+        && matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+    if !wrapping_row {
+        return compute_flexbox_layout(tree, node_id, inputs);
+    }
+    let known_width = inputs.known_dimensions.width;
+    if let Some(width) = known_width {
+        inputs.known_dimensions.width = Some(relax(width));
+    } else if let AvailableSpace::Definite(width) = inputs.available_space.width {
+        inputs.available_space.width = AvailableSpace::Definite(relax(width));
+    }
+    let mut output = compute_flexbox_layout(tree, node_id, inputs);
+    // A known dimension is imposed by the parent. Preserve any independent
+    // result from Taffy (e.g. an intrinsic or constrained width).
+    if let Some(width) = known_width
+        && output.size.width == relax(width)
+    {
+        output.size.width = width;
+    }
+    output
 }
 
 impl taffy::CacheTree for BaseDocument {

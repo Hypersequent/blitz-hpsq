@@ -26,6 +26,19 @@ pub(crate) mod parley {
     pub(crate) use parley::style::*;
 }
 
+/// pdfmadness: the `ui-*` generic families of CSS Fonts 4. Stylo in Servo mode reads them as
+/// ordinary family names, which no font has, so `font-family: ui-monospace` on its own fell
+/// through to the default font.
+pub(crate) fn ui_generic(name: &str) -> Option<parley::GenericFamily> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "ui-monospace" => parley::GenericFamily::UiMonospace,
+        "ui-sans-serif" => parley::GenericFamily::UiSansSerif,
+        "ui-serif" => parley::GenericFamily::UiSerif,
+        "ui-rounded" => parley::GenericFamily::UiRounded,
+        _ => return None,
+    })
+}
+
 pub(crate) fn generic_font_family(input: stylo::GenericFontFamily) -> parley::GenericFamily {
     match input {
         stylo::GenericFontFamily::None => parley::GenericFamily::SansSerif,
@@ -53,6 +66,10 @@ pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::Quer
                 #[cfg(target_os = "macos")]
                 if name == "BlinkMacSystemFont" {
                     break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
+                }
+                // pdfmadness: see `ui_generic`.
+                if let Some(generic) = ui_generic(name) {
+                    break 'ret parley::QueryFamily::Generic(generic);
                 }
 
                 break 'ret parley::QueryFamily::Named(name);
@@ -148,6 +165,10 @@ pub(crate) fn style(
                     #[cfg(target_os = "macos")]
                     if name == "BlinkMacSystemFont" {
                         break 'ret parley::FontFamily::Generic(parley::GenericFamily::SystemUi);
+                    }
+                    // pdfmadness: see `ui_generic`.
+                    if let Some(generic) = ui_generic(name) {
+                        break 'ret parley::FontFamily::Generic(generic);
                     }
 
                     break 'ret parley::FontFamily::Named(Cow::Owned(name.to_string()));
